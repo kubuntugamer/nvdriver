@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""Verify (and, when missing, annotate) the x86 mitigation site tables for the Rust core.
+
+`utils.mk` builds the Rust crate with `-Z function-return=thunk-extern` (and
+`-Z retpoline-external-thunk`) on mitigated kernels, so every Rust return is a
+`jmp __x86_return_thunk` and every Rust indirect call a `jmp/call __x86_indirect_thunk_*`.
+The kernel patches those sites at load through `.return_sites` / `.retpoline_sites`.
+
+objtool registers the sites of the C objects kbuild compiles. `nv-rust.o_binary` reaches
+the module through `cmd_rustcopy` as a prebuilt blob, so only kernels whose build runs
+objtool over the linked module (Ubuntu 6.8/7.x) register the Rust sites. On kernels that
+run objtool per object (RHEL 9 5.14) the Rust sites are never registered: with
+`retbleed: Not affected` the kernel points `__x86_return_thunk` at `__warn_thunk`, the
+first Rust return warns "Unpatched return thunk in use" and sets taint W, and Rust
+indirect calls keep an unmitigated thunk. See issue #678.
+
+Annotating is deliberately conditional: objtool skips a module whose tables already exist,
+so annotating a build that is already complete would drop the C sites. `--ensure` therefore
+checks first, annotates only the Rust object when the module is short, relinks, and fails
+the build if the tables are still incomplete.
+
+This tool reads ELF tables directly; it needs binutils nowhere. It never loads a module.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import shutil
+import struct
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+EM_X86_64 = 62
+SHT_SYMTAB, SHT_RELA, SHT_SYMTAB_SHNDX = 2, 4, 18
+SHN_UNDEF, SHN_XINDEX = 0, 0xFFFF
+RETURN_THUNK = "__x86_return_thunk"
+INDIRECT_THUNK_PREFIX = "__x86_indirect_thunk_"
+RETURN_SITES = ".return_sites"
+RETPOLINE_SITES = ".retpoline_sites"
+
+
+class Elf:
+    """Minimal ELF64 little-endian reader: sections, symbols and RELA entries."""
+
+    def __init__(self, path: pathlib.Path):
+        self.path = pathlib.Path(path)
+        self.raw = self.path.read_bytes()
+        if self.raw[:4] != b"\x7fELF" or self.raw[4] != 2 or self.raw[5] != 1:
+            raise ValueError(f"{self.path}: not a 64-bit little-endian ELF object")
+        (_, _, self.machine, _, _, _, shoff, _, _, _, _, shentsize,
+         shnum, shstrndx) = struct.unpack_from("<16sHHIQQQIHHHHHH", self.raw, 0)
+        self.sh = [
+            struct.unpack_from("<IIQQQQIIQQ", self.raw, shoff + i * shentsize)
+            for i in range(shnum)
+        ]
+        names = self._blob(self.sh[shstrndx]) if shstrndx < shnum else b""
+        self.names = [self._cstr(names, s[0]) for s in self.sh]
+        self.symbols = self._symbols()
+
+    def _blob(self, s) -> bytes:
+        return self.raw[s[4]:s[4] + s[5]]
+
+    @staticmethod
+    def _cstr(table: bytes, off: int) -> str:
+        if not table:
+            return ""
+        end = table.find(b"\0", off)
+        return table[off:end if end != -1 else len(table)].decode(errors="replace")
+
+    def section(self, name: str) -> int | None:
+        for i, n in enumerate(self.names):
+            if n == name:
+                return i
+        return None
+
+    def _symbols(self) -> list[tuple[str, int, int]]:
+        out: list[tuple[str, int, int]] = []
+        for i, s in enumerate(self.sh):
+            if s[1] != SHT_SYMTAB:
+                continue
+            body = self._blob(s)
+            strtab = self._blob(self.sh[s[6]]) if s[6] < len(self.sh) else b""
+            entsize = s[9] or 24
+            xindex = None
+            for t in self.sh:
+                if t[1] == SHT_SYMTAB_SHNDX and t[6] == i:
+                    xindex = self._blob(t)
+                    break
+            for k in range(s[5] // entsize):
+                name, info, _, shndx, value, _ = struct.unpack_from(
+                    "<IBBHQQ", body, k * entsize
+                )
+                if shndx == SHN_XINDEX and xindex is not None:
+                    shndx = struct.unpack_from("<I", xindex, k * 4)[0]
+                out.append((self._cstr(strtab, name), shndx, value, info & 0xF))
+            break
+        return out
+
+    def relocations(self):
+        """Yield (target_section, symbol_index, symbol_name, addend) for every RELA entry."""
+        for i, s in enumerate(self.sh):
+            if s[1] != SHT_RELA:
+                continue
+            body = self._blob(s)
+            entsize = s[9] or 24
+            for k in range(s[5] // entsize):
+                off, info, addend = struct.unpack_from("<QQq", body, k * entsize)
+                sym = info >> 32
+                name, shndx, _, kind = (
+                    self.symbols[sym] if sym < len(self.symbols) else ("", SHN_UNDEF, 0, 0)
+                )
+                yield s[7], off, name, shndx, kind, addend
+
+
+def _sites(section_index: int | None, elf: Elf) -> set[tuple[int, int]]:
+    """Read a `.return_sites`/`.retpoline_sites` table as (target section, offset) pairs."""
+    if section_index is None:
+        return set()
+    table = elf.sh[section_index]
+    out: set[tuple[int, int]] = set()
+    for i, s in enumerate(elf.sh):
+        if s[1] != SHT_RELA or s[7] != section_index:
+            continue
+        body = elf._blob(s)
+        entsize = s[9] or 24
+        for k in range(s[5] // entsize):
+            _, info, addend = struct.unpack_from("<QQq", body, k * entsize)
+            sym = info >> 32
+            target = elf.symbols[sym][1] if sym < len(elf.symbols) else SHN_UNDEF
+            if target != SHN_UNDEF:
+                out.add((target, addend))
+    return out
+
+
+def coverage(path: pathlib.Path) -> dict:
+    """Count mitigation call sites and how many of them a kernel can patch."""
+    elf = Elf(path)
+    thunk: set[tuple[int, int]] = set()
+    indirect: set[tuple[int, int]] = set()
+    for target, off, name, _, _, _ in elf.relocations():
+        if name == RETURN_THUNK:
+            # jmp rel32: the relocation points at the displacement, the site at the opcode.
+            if off > 0:
+                thunk.add((target, off - 1))
+        elif name.startswith(INDIRECT_THUNK_PREFIX):
+            if off > 0:
+                indirect.add((target, off - 1))
+    registered = _sites(elf.section(RETURN_SITES), elf)
+    retpoline = _sites(elf.section(RETPOLINE_SITES), elf)
+    return {
+        "path": str(path),
+        "machine_is_x86_64": elf.machine == EM_X86_64,
+        "return_thunk_sites": len(thunk),
+        "return_sites": len(registered),
+        "missing_return_sites": len(thunk - registered),
+        "indirect_thunk_sites": len(indirect),
+        "retpoline_sites": len(retpoline),
+        "missing_retpoline_sites": len(indirect - retpoline),
+    }
+
+
+def rethunk_enabled(kernel_output: pathlib.Path | None, release: str | None = None) -> bool:
+    """Mirror utils.mk: explicit override first, then the kernel config."""
+    override = os.environ.get("NV_RS_KERNEL_RETHUNK")
+    if override == "1":
+        return True
+    if override == "0":
+        return False
+    candidates = []
+    if kernel_output:
+        candidates.append(pathlib.Path(kernel_output) / ".config")
+    if release:
+        candidates.append(pathlib.Path(f"/boot/config-{release}"))
+    candidates.append(pathlib.Path(f"/lib/modules/{os.uname().release}/build/.config"))
+    for cfg in candidates:
+        try:
+            text = cfg.read_text(errors="ignore")
+        except OSError:
+            continue
+        return "CONFIG_MITIGATION_RETHUNK=y" in text or "CONFIG_RETHUNK=y" in text
+    return False
+
+
+def locate_objtool(kernel_output: pathlib.Path | None) -> pathlib.Path | None:
+    candidates = []
+    env = os.environ.get("NV_RS_OBJTOOL")
+    if env:
+        candidates.append(pathlib.Path(env))
+    if kernel_output:
+        candidates.append(pathlib.Path(kernel_output) / "tools/objtool/objtool")
+    candidates.append(
+        pathlib.Path(f"/lib/modules/{os.uname().release}/build/tools/objtool/objtool")
+    )
+    candidates.extend(
+        sorted(pathlib.Path("/usr/src/kernels").glob("*/tools/objtool/objtool"), reverse=True)
+    )
+    which = shutil.which("objtool")
+    if which:
+        candidates.append(pathlib.Path(which))
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def annotate(object_path: pathlib.Path, objtool: pathlib.Path) -> dict:
+    """Run objtool over a prebuilt object so it carries its own site tables."""
+    # objtool prints its usage on stderr.
+    help_text = "".join(
+        p.stdout + p.stderr
+        for p in (
+            subprocess.run([str(objtool), "--help"], capture_output=True, text=True),
+            subprocess.run([str(objtool)], capture_output=True, text=True),
+        )
+    )
+    flags = ["--module"]
+    if "--rethunk" in help_text:
+        flags.append("--rethunk")
+    if "--retpoline" in help_text:
+        flags.append("--retpoline")
+    if "--orc" in help_text:
+        flags.append("--orc")
+    if "--link" in help_text:
+        flags.append("--link")
+    tmp = object_path.with_name(object_path.name + ".sites.tmp")
+    proc = subprocess.run(
+        [str(objtool), *flags, "-o", str(tmp), str(object_path)],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 or not tmp.exists():
+        tmp.unlink(missing_ok=True)
+        raise SystemExit(
+            "check_return_sites: objtool failed on "
+            f"{object_path} (exit {proc.returncode}).\n{proc.stderr.strip()[-1500:]}"
+        )
+    before, after = coverage(object_path), coverage(tmp)
+    if after["return_thunk_sites"] and after["missing_return_sites"]:
+        tmp.unlink(missing_ok=True)
+        raise SystemExit(
+            "check_return_sites: objtool produced "
+            f"{after['missing_return_sites']} unregistered return sites in {tmp}; "
+            "refusing to replace the object."
+        )
+    os.replace(tmp, object_path)
+    return {
+        "objtool": str(objtool),
+        "flags": flags,
+        "return_sites_added": after["return_sites"] - before["return_sites"],
+        "retpoline_sites_added": after["retpoline_sites"] - before["retpoline_sites"],
+    }
+
+
+def _emit(payload: dict, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return
+    if payload.get("skipped"):
+        print(f"return sites: skipped ({payload['reason']})")
+        return
+    if "coverage" not in payload:
+        # --annotate reports the annotation alone; there is no module table to print.
+        print(
+            f"return sites: annotated {payload['return_sites_added']} return sites and "
+            f"{payload['retpoline_sites_added']} retpoline sites"
+        )
+        return
+    line = (
+        "return sites: {return_sites}/{return_thunk_sites} registered"
+        "  indirect: {retpoline_sites}/{indirect_thunk_sites} registered"
+    ).format(**payload["coverage"])
+    if payload["coverage"]["missing_return_sites"]:
+        line += f"  MISSING {payload['coverage']['missing_return_sites']}"
+    print(line)
+
+
+def check(module: pathlib.Path, as_json: bool) -> int:
+    report = coverage(module)
+    payload = {"ok": report["missing_return_sites"] == 0, "coverage": report}
+    _emit(payload, as_json)
+    if not payload["ok"]:
+        print(
+            f"check_return_sites: {report['missing_return_sites']} of "
+            f"{report['return_thunk_sites']} return-thunk calls in {module} have no "
+            f"{RETURN_SITES} entry, so a mitigated kernel cannot patch them (#678). "
+            "Run `--ensure` (the module build does) to annotate nv-rust.o_binary.",
+            file=sys.stderr,
+        )
+    return 0 if payload["ok"] else 1
+
+
+def ensure(
+    module: pathlib.Path,
+    object_path: pathlib.Path,
+    rebuild: str | None,
+    kernel_output: pathlib.Path | None,
+    as_json: bool,
+) -> int:
+    if not rethunk_enabled(kernel_output):
+        _emit({"skipped": True, "reason": "kernel has no return thunks"}, as_json)
+        return 0
+    if not module.is_file():
+        # The kbuild step precedes this one; a missing module means that step failed, and
+        # check_kernel_module.py reports it next.
+        _emit({"skipped": True, "reason": f"{module} is not built"}, as_json)
+        return 0
+    report = coverage(module)
+    if report["missing_return_sites"] == 0:
+        _emit({"ok": True, "annotated": False, "coverage": report}, as_json)
+        return 0
+    if os.environ.get("NV_RS_RETURN_SITES_REBUILD") == "1":
+        # The relink already ran inside --rebuild; report instead of recursing through the
+        # Makefile hook that started it.
+        print(
+            f"check_return_sites: {report['missing_return_sites']} of "
+            f"{report['return_thunk_sites']} return-thunk sites are still unregistered "
+            f"in {module} after annotating {object_path.name}. The kernel's objtool pass may "
+            "be replacing the annotated table; report this on #678 rather than loading "
+            "the module.",
+            file=sys.stderr,
+        )
+        return 1
+    if not object_path.is_file():
+        print(
+            f"check_return_sites: {module} is missing {report['missing_return_sites']} "
+            f"return sites and {object_path} does not exist",
+            file=sys.stderr,
+        )
+        return 1
+    obj_report = coverage(object_path)
+    payload: dict = {"annotated": False, "coverage_before": report}
+    if obj_report["missing_return_sites"]:
+        objtool = locate_objtool(kernel_output)
+        if objtool is None:
+            print(
+                "check_return_sites: "
+                f"{report['missing_return_sites']} return sites in {module} are unpatched "
+                "and no objtool was found. Install the kernel's objtool (usually "
+                "`/usr/src/kernels/$(uname -r)/tools/objtool/objtool`, shipped by "
+                "kernel-devel) or set NV_RS_OBJTOOL. Without it the module loads with "
+                "\"Unpatched return thunk in use\" and taint W (#678).",
+                file=sys.stderr,
+            )
+            return 1
+        payload["annotation"] = annotate(object_path, objtool)
+        payload["annotated"] = True
+        print(
+            f"annotated {object_path.name} with {payload['annotation']['return_sites_added']} "
+            f"return sites and {payload['annotation']['retpoline_sites_added']} retpoline "
+            "sites; relinking",
+            file=sys.stderr,
+        )
+    if rebuild:
+        proc = subprocess.run(
+            rebuild,
+            shell=True,
+            cwd=ROOT,
+            env={**os.environ, "NV_RS_RETURN_SITES_REBUILD": "1"},
+        )
+        if proc.returncode != 0:
+            print("check_return_sites: module relink failed", file=sys.stderr)
+            return 1
+    final = coverage(module)
+    payload["coverage"] = final
+    payload["ok"] = final["missing_return_sites"] == 0
+    _emit(payload, as_json)
+    if not payload["ok"]:
+        print(
+            "check_return_sites: "
+            f"{final['missing_return_sites']} return sites are still unregistered after "
+            "annotation. The kernel's objtool pass may be replacing the annotated table; "
+            "report this on #678 rather than loading the module.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--check", metavar="MODULE", type=pathlib.Path)
+    ap.add_argument("--ensure", metavar="MODULE", type=pathlib.Path)
+    ap.add_argument("--annotate", metavar="OBJECT", type=pathlib.Path)
+    ap.add_argument("--object", metavar="OBJECT", type=pathlib.Path,
+                    help="prebuilt Rust object (nv-rust.o_binary)")
+    ap.add_argument("--rebuild", metavar="CMD", help="command that relinks the module")
+    ap.add_argument("--kernel-output", metavar="DIR", type=pathlib.Path)
+    ap.add_argument("--objtool", metavar="PATH", type=pathlib.Path)
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+
+    if args.annotate:
+        objtool = args.objtool or locate_objtool(args.kernel_output)
+        if objtool is None:
+            print("check_return_sites: no objtool found (set NV_RS_OBJTOOL)", file=sys.stderr)
+            return 1
+        result = annotate(args.annotate, objtool)
+        _emit({"ok": True, **result}, args.json)
+        return 0
+    if args.ensure:
+        if args.object is None:
+            ap.error("--ensure needs --object")
+        return ensure(args.ensure, args.object, args.rebuild, args.kernel_output, args.json)
+    if args.check:
+        return check(args.check, args.json)
+    ap.error("one of --check, --ensure or --annotate is required")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
