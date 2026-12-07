@@ -67,6 +67,10 @@ class Elf:
     def __init__(self, path: pathlib.Path):
         self.path = pathlib.Path(path)
         self.raw = self.path.read_bytes()
+        # A truncated header is a typed error, not an IndexError or struct.error: the
+        # stock-baseline path records it as an entry and must not abort --check/--ensure.
+        if len(self.raw) < 64:
+            raise ValueError(f"{self.path}: truncated ELF header")
         if self.raw[:4] != b"\x7fELF" or self.raw[4] != 2 or self.raw[5] != 1:
             raise ValueError(f"{self.path}: not a 64-bit little-endian ELF object")
         (_, _, self.machine, _, _, _, shoff, _, _, _, _, shentsize,
@@ -202,28 +206,40 @@ def coverage(path: pathlib.Path) -> dict:
 
 def stock_blobs(
     objects: list[pathlib.Path] | None = None, driver_dir: pathlib.Path | None = None
-) -> list[pathlib.Path]:
-    """Stock NVIDIA objects to report beside ours; they are never gated or annotated."""
+) -> tuple[list[pathlib.Path], list[dict]]:
+    """Stock NVIDIA objects to report beside ours; they are never gated or annotated.
+
+    A driver directory without a packaged blob becomes an error entry instead of aborting:
+    the baseline is diagnostic, so it must not change the exit status of a real build.
+    """
     paths = [pathlib.Path(p) for p in objects or ()]
+    errors: list[dict] = []
     if driver_dir is not None:
         root = pathlib.Path(driver_dir)
         found = [root / rel for rel in STOCK_BLOB_PATHS if (root / rel).is_file()]
-        if not found:
-            raise SystemExit(
-                f"check_return_sites: {root} contains none of "
-                + ", ".join(STOCK_BLOB_PATHS)
+        if found:
+            paths.extend(found)
+        else:
+            errors.append(
+                {
+                    "path": str(root),
+                    "error": "no stock blob ("
+                    + ", ".join(STOCK_BLOB_PATHS)
+                    + ") under this directory",
+                }
             )
-        paths.extend(found)
-    return paths
+    return paths, errors
 
 
-def stock_baseline(paths: list[pathlib.Path]) -> list[dict]:
+def stock_baseline(
+    paths: list[pathlib.Path], errors: list[dict] | tuple[dict, ...] = ()
+) -> list[dict]:
     """Coverage of the stock driver's prebuilt blobs, for comparison only.
 
     An unreadable or absent object becomes an entry with an `error` rather than failing the
     build: this path is diagnostic, so a bad reference must not break a real module build.
     """
-    out: list[dict] = []
+    out: list[dict] = list(errors)
     for path in paths:
         try:
             out.append(coverage(path))
@@ -407,12 +423,12 @@ def _emit(payload: dict, as_json: bool) -> None:
 
 
 def check(
-    module: pathlib.Path, as_json: bool, stock: list[pathlib.Path] | None = None
+    module: pathlib.Path, as_json: bool, baseline: list[dict] | None = None
 ) -> int:
     report = coverage(module)
     payload: dict = {"ok": report["missing_return_sites"] == 0, "coverage": report}
-    if stock:
-        payload["stock_baseline"] = stock_baseline(stock)
+    if baseline:
+        payload["stock_baseline"] = list(baseline)
     _emit(payload, as_json)
     if not payload["ok"]:
         print(
@@ -431,9 +447,9 @@ def ensure(
     rebuild: str | None,
     kernel_output: pathlib.Path | None,
     as_json: bool,
-    stock: list[pathlib.Path] | None = None,
+    baseline: list[dict] | None = None,
 ) -> int:
-    baseline = stock_baseline(stock) if stock else []
+    baseline = list(baseline or ())
 
     def with_baseline(payload: dict) -> dict:
         if baseline:
@@ -487,6 +503,19 @@ def ensure(
             file=sys.stderr,
         )
 
+    def discard_module() -> None:
+        # A module this check cannot make whole must not stay where dev_reload.sh would
+        # insmod it: the build is already failing, and a later phased load must not find a
+        # candidate whose return sites were never patched (#678).
+        if not module.exists():
+            return
+        try:
+            module.unlink()
+        except OSError as exc:
+            print(f"check_return_sites: could not remove {module}: {exc}", file=sys.stderr)
+            return
+        print(f"check_return_sites: removed the rejected {module}", file=sys.stderr)
+
     if obj_report["missing_return_sites"]:
         objtool = locate_objtool(kernel_output)
         if objtool is None:
@@ -499,6 +528,7 @@ def ensure(
                 "\"Unpatched return thunk in use\" and taint W (#678).",
                 file=sys.stderr,
             )
+            discard_module()
             return 1
         original = object_path.read_bytes()
         payload["annotation"] = annotate(object_path, objtool)
@@ -518,6 +548,7 @@ def ensure(
         )
         if proc.returncode != 0:
             restore_original()
+            discard_module()
             print("check_return_sites: module relink failed", file=sys.stderr)
             return 1
     final = coverage(module)
@@ -526,10 +557,7 @@ def ensure(
     _emit(payload, as_json)
     if not payload["ok"]:
         restore_original()
-        if rebuild and module.exists():
-            # A module this check rejects must not stay where dev_reload.sh would insmod it.
-            module.unlink()
-            print(f"check_return_sites: removed the rejected {module}", file=sys.stderr)
+        discard_module()
         print(
             "check_return_sites: "
             f"{final['missing_return_sites']} return sites are still unregistered after "
@@ -573,7 +601,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
-    stock = stock_blobs(args.stock_object, args.stock_driver)
+    stock, stock_errors = stock_blobs(args.stock_object, args.stock_driver)
+    baseline = stock_baseline(stock, stock_errors) if (stock or stock_errors) else []
 
     if args.annotate:
         objtool = args.objtool or locate_objtool(args.kernel_output)
@@ -587,10 +616,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.object is None:
             ap.error("--ensure needs --object")
         return ensure(
-            args.ensure, args.object, args.rebuild, args.kernel_output, args.json, stock
+            args.ensure, args.object, args.rebuild, args.kernel_output, args.json, baseline
         )
     if args.check:
-        return check(args.check, args.json, stock)
+        return check(args.check, args.json, baseline)
     ap.error("one of --check, --ensure or --annotate is required")
     return 2
 

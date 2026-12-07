@@ -39,7 +39,7 @@ MOD = _load_module()
 class _ClearOverrides:
     """Config and discovery tests must not inherit an override from the caller's shell."""
 
-    VARIABLES = ("NV_RS_KERNEL_RETHUNK", "NV_RS_OBJTOOL")
+    VARIABLES = ("NV_RS_KERNEL_RETHUNK", "NV_RS_OBJTOOL", "NV_RS_RETURN_SITES_REBUILD")
 
     def setUp(self):
         self._saved = {name: os.environ.pop(name, None) for name in self.VARIABLES}
@@ -173,20 +173,34 @@ class ObjtoolDiscoveryTest(_ClearOverrides, unittest.TestCase):
                     os.environ["NV_RS_OBJTOOL"] = old
 
 
-def _synthetic_elf(*, extended: bool) -> bytes:
-    """A minimal ELF64 object whose site-table entry resolves through a symbol value."""
+def _synthetic_elf(
+    *, extended: bool, thunk_rela: bool = False, repaired: bool = True
+) -> bytes:
+    """A minimal ELF64 object whose site-table entry resolves through a symbol value.
+
+    `thunk_rela` adds a real `__x86_return_thunk` call the kernel must patch; `repaired=False`
+    empties the site table's relocations, which is the pre-fix module state (#678).
+    """
     names = b"\0.shstrtab\0.text\0.symtab\0.strtab\0.return_sites\0.rela.return_sites\0"
+    strtab = b"\0site\0"
     symtab = b"\0" * 24 + struct.pack("<IBBHQQ", 1, 0, 0, 2, 16, 0)
-    rela = struct.pack("<QQq", 0, (1 << 32) | 1, 0)
+    rela = struct.pack("<QQq", 0, (1 << 32) | 1, 0) if repaired else b""
+    if thunk_rela:
+        names += b".rela.text\0"
+        strtab = b"\0site\0__x86_return_thunk\0"
+        symtab += struct.pack("<IBBHQQ", len(b"\0site\0"), 0, 0, 0, 0, 0)
     sections = [
         (0, 0, b"", 0, 0, 0),  # null; section zero carries the escaped count/index
         (names.index(b".shstrtab"), 3, names, 0, 0, 0),
         (names.index(b".text"), 1, b"\x90" * 32, 0, 0, 0),
         (names.index(b".symtab"), 2, symtab, 4, 1, 24),
-        (names.index(b".strtab"), 3, b"\0site\0", 0, 0, 0),
+        (names.index(b".strtab"), 3, strtab, 0, 0, 0),
         (names.index(b".return_sites"), 1, b"\0\0\0\0", 0, 0, 0),
         (names.index(b".rela.return_sites"), 4, rela, 3, 5, 24),
     ]
+    if thunk_rela:
+        sections.append((names.index(b".rela.text"), 4,
+                         struct.pack("<QQq", 1, (2 << 32) | 2, 0), 3, 2, 24))
     offset, bodies, headers = 64, [], []
     for i, (name, kind, data, link, info, entsize) in enumerate(sections):
         if i == 0:
@@ -212,6 +226,25 @@ def _synthetic_elf(*, extended: bool) -> bytes:
     for i, entry in enumerate([sh0] + headers[1:]):
         struct.pack_into("<IIQQQQIIQQ", out, shoff + 64 * i, *entry)
     return bytes(out)
+
+
+class EnsureRejectTest(_ClearOverrides, unittest.TestCase):
+    def test_unrepairable_module_leaves_the_reload_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kernel_output = pathlib.Path(tmp)
+            (kernel_output / ".config").write_text("CONFIG_MITIGATION_RETHUNK=y\n")
+            module = kernel_output / "nvidia_rs.ko"
+            module.write_bytes(_synthetic_elf(extended=False, thunk_rela=True, repaired=False))
+            obj = kernel_output / "nv-rust.o_binary"
+            obj.write_bytes(module.read_bytes())
+            real_locate = MOD.locate_objtool
+            MOD.locate_objtool = lambda *_: None
+            try:
+                status = MOD.ensure(module, obj, None, kernel_output, True)
+            finally:
+                MOD.locate_objtool = real_locate
+            self.assertEqual(status, 1)
+            self.assertFalse(module.exists(), "a module with unpatched return sites stayed loadable")
 
 
 class ElfTableTest(unittest.TestCase):
@@ -265,12 +298,52 @@ class StockBaselineTest(unittest.TestCase):
             blob = pathlib.Path(tmp) / "kernel-open" / "nvidia" / "nv-kernel.o_binary"
             blob.parent.mkdir(parents=True)
             blob.write_bytes(_synthetic_elf(extended=True))
-            self.assertEqual(MOD.stock_blobs(driver_dir=pathlib.Path(tmp)), [blob])
+            paths, errors = MOD.stock_blobs(driver_dir=pathlib.Path(tmp))
+            self.assertEqual(paths, [blob])
+            self.assertEqual(errors, [])
 
-    def test_driver_directory_without_blobs_is_an_error(self):
+    def test_driver_directory_without_blobs_is_an_error_entry(self):
+        # The baseline is diagnostic: a wrong directory must not fail the module gate.
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(SystemExit):
-                MOD.stock_blobs(driver_dir=pathlib.Path(tmp))
+            paths, errors = MOD.stock_blobs(driver_dir=pathlib.Path(tmp))
+            self.assertEqual(paths, [])
+            self.assertEqual(errors[0]["path"], str(tmp))
+            self.assertIn("no stock blob", errors[0]["error"])
+            report = MOD.stock_baseline(paths, errors)
+            self.assertIn("error", report[0])
+
+    def test_truncated_object_is_reported_not_raised(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = pathlib.Path(tmp) / "truncated.o_binary"
+            stub.write_bytes(b"\x7fELF")
+            report = MOD.stock_baseline([stub])
+            self.assertEqual(len(report), 1)
+            self.assertIn("truncated ELF header", report[0]["error"])
+
+    def test_bad_references_do_not_change_check_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            module = pathlib.Path(tmp) / "module.ko"
+            module.write_bytes(_synthetic_elf(extended=False))
+            stub = pathlib.Path(tmp) / "truncated.o_binary"
+            stub.write_bytes(b"\x7fELF")
+            empty = pathlib.Path(tmp) / "no-blobs"
+            empty.mkdir()
+            commands = [
+                [sys.executable, str(SCRIPT), "--check", str(module), "--json"],
+                [sys.executable, str(SCRIPT), "--check", str(module), "--json",
+                 "--stock-object", str(stub), "--stock-driver", str(empty)],
+            ]
+            statuses = []
+            for command in commands:
+                proc = subprocess.run(command, capture_output=True, text=True)
+                statuses.append(proc.returncode)
+                self.assertTrue(json.loads(proc.stdout)["ok"], proc.stderr)
+            self.assertEqual(statuses, [0, 0])
+            payload = json.loads(subprocess.run(
+                commands[1], capture_output=True, text=True
+            ).stdout)
+            self.assertEqual(len(payload["stock_baseline"]), 2)
+            self.assertTrue(all("error" in item for item in payload["stock_baseline"]))
 
     def test_check_reports_baseline_without_changing_status(self):
         with tempfile.TemporaryDirectory() as tmp:
