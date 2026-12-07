@@ -35,6 +35,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 EM_X86_64 = 62
@@ -244,7 +245,14 @@ def annotate(object_path: pathlib.Path, objtool: pathlib.Path) -> dict:
     )
     actions = [f for f in ("--rethunk", "--retpoline", "--orc") if f in help_text]
     options = [f for f in ("--module", "--link") if f in help_text]
-    tmp = object_path.with_name(object_path.name + ".sites.tmp")
+    # A unique name per invocation: a file left behind by an interrupted run must never be
+    # mistaken for this run's objtool output and substituted for the current object.
+    handle, tmp_name = tempfile.mkstemp(
+        prefix=object_path.name + ".sites.", dir=object_path.parent
+    )
+    os.close(handle)
+    tmp = pathlib.Path(tmp_name)
+    tmp.unlink()
     failures: list[str] = []
     command: list[str] | None = None
     if "--output" in help_text:
@@ -434,6 +442,10 @@ def ensure(
     _emit(payload, as_json)
     if not payload["ok"]:
         restore_original()
+        if rebuild and module.exists():
+            # A module this check rejects must not stay where dev_reload.sh would insmod it.
+            module.unlink()
+            print(f"check_return_sites: removed the rejected {module}", file=sys.stderr)
         print(
             "check_return_sites: "
             f"{final['missing_return_sites']} return sites are still unregistered after "

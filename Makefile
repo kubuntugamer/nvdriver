@@ -11,10 +11,15 @@ modules:
 # per object (RHEL 9 5.14) never register its return/retpoline sites (#678). Verify the module
 # and, only when it is short, annotate the blob with objtool and relink. objtool skips a module
 # whose tables already exist, so annotating a complete build would drop the C sites: check first.
+# make -n executes recipe lines that reference $(MAKE), so the repair must not run then.
+ifeq ($(findstring n,$(firstword -$(MAKEFLAGS))),)
 	@python3 $(ROOT)/tools/check_return_sites.py --ensure $(ROOT)/kernel-open/nvidia_rs.ko \
 		--object $(ROOT)/kernel-open/nvidia/nv-rust.o_binary \
-		--kernel-output $(KERNEL_OUTPUT) \
-		--rebuild "$(MAKE) -C $(abspath $(KERNEL_OUTPUT)) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open modules"
+		--kernel-output $(realpath $(KERNEL_OUTPUT)) \
+		--rebuild "$(MAKE) -C $(realpath $(KERNEL_OUTPUT)) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open modules"
+else
+	@echo "check_return_sites: audit skipped under make -n"
+endif
 	cd $(ROOT) && \
 		KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(realpath $(KERNEL_OUTPUT))) \
 		python3 tools/check_kernel_module.py
