@@ -23,6 +23,14 @@ Only return sites gate the build. The indirect table is reported but not require
 leaves one indirect site unregistered on every measured build (336 of 337), so requiring it
 would fail builds that are as complete as the kernel's own objtool makes them.
 
+`--stock-object`/`--stock-driver` report the stock driver's own prebuilt blobs
+(`nv-kernel.o_binary`, `nv-modeset-kernel.o_binary`) beside ours as a comparison baseline.
+Those blobs are packaged the same way `nv-rust.o_binary` is -- a prebuilt object symlinked
+into the module's object list -- and carry no `.return_sites` of their own, so on a
+per-object-objtool kernel the stock module has the same unregistered sites unless its
+kbuild registers them. The baseline is informational: it never changes the exit status and
+is never annotated.
+
 This tool reads ELF tables directly; it needs binutils nowhere. It never loads a module.
 """
 from __future__ import annotations
@@ -45,6 +53,12 @@ RETURN_THUNK = "__x86_return_thunk"
 INDIRECT_THUNK_PREFIX = "__x86_indirect_thunk_"
 RETURN_SITES = ".return_sites"
 RETPOLINE_SITES = ".retpoline_sites"
+STOCK_BLOB_PATHS = (
+    "kernel-open/nvidia/nv-kernel.o_binary",
+    "kernel/nvidia/nv-kernel.o_binary",
+    "kernel-open/nvidia-modeset/nv-modeset-kernel.o_binary",
+    "kernel/nvidia-modeset/nv-modeset-kernel.o_binary",
+)
 
 
 class Elf:
@@ -168,8 +182,10 @@ def coverage(path: pathlib.Path) -> dict:
         elif name.startswith(INDIRECT_THUNK_PREFIX):
             if off > 0:
                 indirect.add((target, off - 1))
-    registered = _sites(elf.section(RETURN_SITES), elf)
-    retpoline = _sites(elf.section(RETPOLINE_SITES), elf)
+    return_index = elf.section(RETURN_SITES)
+    retpoline_index = elf.section(RETPOLINE_SITES)
+    registered = _sites(return_index, elf)
+    retpoline = _sites(retpoline_index, elf)
     return {
         "path": str(path),
         "machine_is_x86_64": elf.machine == EM_X86_64,
@@ -179,7 +195,41 @@ def coverage(path: pathlib.Path) -> dict:
         "indirect_thunk_sites": len(indirect),
         "retpoline_sites": len(retpoline),
         "missing_retpoline_sites": len(indirect - retpoline),
+        "has_return_site_table": return_index is not None,
+        "has_retpoline_site_table": retpoline_index is not None,
     }
+
+
+def stock_blobs(
+    objects: list[pathlib.Path] | None = None, driver_dir: pathlib.Path | None = None
+) -> list[pathlib.Path]:
+    """Stock NVIDIA objects to report beside ours; they are never gated or annotated."""
+    paths = [pathlib.Path(p) for p in objects or ()]
+    if driver_dir is not None:
+        root = pathlib.Path(driver_dir)
+        found = [root / rel for rel in STOCK_BLOB_PATHS if (root / rel).is_file()]
+        if not found:
+            raise SystemExit(
+                f"check_return_sites: {root} contains none of "
+                + ", ".join(STOCK_BLOB_PATHS)
+            )
+        paths.extend(found)
+    return paths
+
+
+def stock_baseline(paths: list[pathlib.Path]) -> list[dict]:
+    """Coverage of the stock driver's prebuilt blobs, for comparison only.
+
+    An unreadable or absent object becomes an entry with an `error` rather than failing the
+    build: this path is diagnostic, so a bad reference must not break a real module build.
+    """
+    out: list[dict] = []
+    for path in paths:
+        try:
+            out.append(coverage(path))
+        except (OSError, ValueError, struct.error) as exc:
+            out.append({"path": str(path), "error": str(exc)})
+    return out
 
 
 def rethunk_enabled(kernel_output: pathlib.Path | None, release: str | None = None) -> bool:
@@ -308,12 +358,32 @@ def annotate(object_path: pathlib.Path, objtool: pathlib.Path) -> dict:
     }
 
 
+def _emit_stock_baseline(report: list[dict]) -> None:
+    for item in report:
+        name = pathlib.Path(item["path"]).name
+        if "error" in item:
+            print(f"stock baseline: {name}: unreadable ({item['error']})")
+            continue
+        line = (
+            f"stock baseline: {name} return: {item['return_sites']}/"
+            f"{item['return_thunk_sites']} registered"
+        )
+        if not item["has_return_site_table"] and item["return_thunk_sites"]:
+            line += " (no " + RETURN_SITES + " table)"
+        line += f"  indirect: {item['retpoline_sites']}/{item['indirect_thunk_sites']}"
+        if not item["has_retpoline_site_table"] and item["indirect_thunk_sites"]:
+            line += " (no " + RETPOLINE_SITES + " table)"
+        print(line)
+
+
 def _emit(payload: dict, as_json: bool) -> None:
     if as_json:
         print(json.dumps(payload, indent=2, sort_keys=True))
         return
+    baseline = payload.get("stock_baseline") or ()
     if payload.get("skipped"):
         print(f"return sites: skipped ({payload['reason']})")
+        _emit_stock_baseline(baseline)
         return
     if "coverage" not in payload:
         # --annotate reports the annotation alone; there is no module table to print.
@@ -321,6 +391,7 @@ def _emit(payload: dict, as_json: bool) -> None:
             f"return sites: annotated {payload['return_sites_added']} return sites and "
             f"{payload['retpoline_sites_added']} retpoline sites"
         )
+        _emit_stock_baseline(baseline)
         return
     line = (
         "return sites: {return_sites}/{return_thunk_sites} registered"
@@ -332,11 +403,16 @@ def _emit(payload: dict, as_json: bool) -> None:
         # Reported, not gated: one indirect site stays unregistered on measured builds.
         line += f"  indirect missing {payload['coverage']['missing_retpoline_sites']}"
     print(line)
+    _emit_stock_baseline(baseline)
 
 
-def check(module: pathlib.Path, as_json: bool) -> int:
+def check(
+    module: pathlib.Path, as_json: bool, stock: list[pathlib.Path] | None = None
+) -> int:
     report = coverage(module)
-    payload = {"ok": report["missing_return_sites"] == 0, "coverage": report}
+    payload: dict = {"ok": report["missing_return_sites"] == 0, "coverage": report}
+    if stock:
+        payload["stock_baseline"] = stock_baseline(stock)
     _emit(payload, as_json)
     if not payload["ok"]:
         print(
@@ -355,18 +431,26 @@ def ensure(
     rebuild: str | None,
     kernel_output: pathlib.Path | None,
     as_json: bool,
+    stock: list[pathlib.Path] | None = None,
 ) -> int:
+    baseline = stock_baseline(stock) if stock else []
+
+    def with_baseline(payload: dict) -> dict:
+        if baseline:
+            payload["stock_baseline"] = baseline
+        return payload
+
     if not rethunk_enabled(kernel_output):
-        _emit({"skipped": True, "reason": "kernel has no return thunks"}, as_json)
+        _emit(with_baseline({"skipped": True, "reason": "kernel has no return thunks"}), as_json)
         return 0
     if not module.is_file():
         # The kbuild step precedes this one; a missing module means that step failed, and
         # check_kernel_module.py reports it next.
-        _emit({"skipped": True, "reason": f"{module} is not built"}, as_json)
+        _emit(with_baseline({"skipped": True, "reason": f"{module} is not built"}), as_json)
         return 0
     report = coverage(module)
     if report["missing_return_sites"] == 0:
-        _emit({"ok": True, "annotated": False, "coverage": report}, as_json)
+        _emit(with_baseline({"ok": True, "annotated": False, "coverage": report}), as_json)
         return 0
     if os.environ.get("NV_RS_RETURN_SITES_REBUILD") == "1":
         # The relink already ran inside --rebuild; report instead of recursing through the
@@ -388,7 +472,7 @@ def ensure(
         )
         return 1
     obj_report = coverage(object_path)
-    payload: dict = {"annotated": False, "coverage_before": report}
+    payload: dict = with_baseline({"annotated": False, "coverage_before": report})
     original: bytes | None = None
 
     def restore_original() -> None:
@@ -467,8 +551,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rebuild", metavar="CMD", help="command that relinks the module")
     ap.add_argument("--kernel-output", metavar="DIR", type=pathlib.Path)
     ap.add_argument("--objtool", metavar="PATH", type=pathlib.Path)
+    ap.add_argument(
+        "--stock-object",
+        metavar="OBJECT",
+        action="append",
+        default=[],
+        type=pathlib.Path,
+        help=(
+            "stock driver blob (nv-kernel.o_binary, nv-modeset-kernel.o_binary) to "
+            "report as a comparison baseline; repeatable, never gated"
+        ),
+    )
+    ap.add_argument(
+        "--stock-driver",
+        metavar="DIR",
+        type=pathlib.Path,
+        help=(
+            "extracted stock driver tree (the NVIDIA .run's package root) whose "
+            "nv-kernel.o_binary / nv-modeset-kernel.o_binary are reported"
+        ),
+    )
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+    stock = stock_blobs(args.stock_object, args.stock_driver)
 
     if args.annotate:
         objtool = args.objtool or locate_objtool(args.kernel_output)
@@ -481,9 +586,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.ensure:
         if args.object is None:
             ap.error("--ensure needs --object")
-        return ensure(args.ensure, args.object, args.rebuild, args.kernel_output, args.json)
+        return ensure(
+            args.ensure, args.object, args.rebuild, args.kernel_output, args.json, stock
+        )
     if args.check:
-        return check(args.check, args.json)
+        return check(args.check, args.json, stock)
     ap.error("one of --check, --ensure or --annotate is required")
     return 2
 

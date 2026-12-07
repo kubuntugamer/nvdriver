@@ -233,5 +233,69 @@ class ElfTableTest(unittest.TestCase):
         self.assertEqual(MOD._sites(elf.section(".return_sites"), elf), {(2, 16)})
 
 
+class StockBaselineTest(unittest.TestCase):
+    """The stock blobs are reported beside ours and never influence the gate."""
+
+    def _blob(self, directory) -> pathlib.Path:
+        path = pathlib.Path(directory) / "nv-kernel.o_binary"
+        path.write_bytes(_synthetic_elf(extended=False))
+        return path
+
+    def test_object_coverage_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blob = self._blob(tmp)
+            report = MOD.stock_baseline([blob])
+            self.assertEqual(len(report), 1)
+            self.assertEqual(report[0]["path"], str(blob))
+            self.assertTrue(report[0]["has_return_site_table"])
+            self.assertFalse(report[0]["has_retpoline_site_table"])
+            self.assertEqual(report[0]["return_sites"], 1)
+            self.assertEqual(report[0]["return_thunk_sites"], 0)
+
+    def test_unreadable_object_is_reported_not_raised(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = pathlib.Path(tmp) / "absent.o_binary"
+            report = MOD.stock_baseline([missing])
+            self.assertEqual(len(report), 1)
+            self.assertIn("error", report[0])
+            self.assertEqual(report[0]["path"], str(missing))
+
+    def test_driver_directory_expands_the_packaged_blobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blob = pathlib.Path(tmp) / "kernel-open" / "nvidia" / "nv-kernel.o_binary"
+            blob.parent.mkdir(parents=True)
+            blob.write_bytes(_synthetic_elf(extended=True))
+            self.assertEqual(MOD.stock_blobs(driver_dir=pathlib.Path(tmp)), [blob])
+
+    def test_driver_directory_without_blobs_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit):
+                MOD.stock_blobs(driver_dir=pathlib.Path(tmp))
+
+    def test_check_reports_baseline_without_changing_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            module = pathlib.Path(tmp) / "module.ko"
+            module.write_bytes(_synthetic_elf(extended=False))
+            blob = self._blob(tmp)
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--check", str(module),
+                 "--stock-object", str(blob), "--json"],
+                capture_output=True,
+                text=True,
+            )
+            payload = json.loads(proc.stdout)
+            self.assertEqual(proc.returncode, 0)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["stock_baseline"][0]["path"], str(blob))
+
+    def test_human_output_marks_a_blob_without_site_tables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blob = self._blob(tmp)
+            coverage = MOD.coverage(blob)
+            self.assertFalse(coverage["has_retpoline_site_table"])
+            payload = {"ok": True, "coverage": coverage, "stock_baseline": [coverage]}
+            MOD._emit(payload, False)
+
+
 if __name__ == "__main__":
     unittest.main()
