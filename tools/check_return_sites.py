@@ -19,6 +19,10 @@ so annotating a build that is already complete would drop the C sites. `--ensure
 checks first, annotates only the Rust object when the module is short, relinks, and fails
 the build if the tables are still incomplete.
 
+Only return sites gate the build. The indirect table is reported but not required: objtool
+leaves one indirect site unregistered on every measured build (336 of 337), so requiring it
+would fail builds that are as complete as the kernel's own objtool makes them.
+
 This tool reads ELF tables directly; it needs binutils nowhere. It never loads a module.
 """
 from __future__ import annotations
@@ -52,6 +56,17 @@ class Elf:
             raise ValueError(f"{self.path}: not a 64-bit little-endian ELF object")
         (_, _, self.machine, _, _, _, shoff, _, _, _, _, shentsize,
          shnum, shstrndx) = struct.unpack_from("<16sHHIQQQIHHHHHH", self.raw, 0)
+        # ELF extended numbering: a count or index too large for the header lives in section
+        # header zero (e_shnum == 0, e_shstrndx == SHN_XINDEX). Large .ko files and rustc
+        # objects use it; without this the table reads as empty and every site looks absent.
+        if shoff and shentsize >= 64 and shoff + 64 <= len(self.raw):
+            sh0 = struct.unpack_from("<IIQQQQIIQQ", self.raw, shoff)
+            if shnum == 0:
+                shnum = sh0[5]
+            if shstrndx == SHN_XINDEX:
+                shstrndx = sh0[6]
+        if not shoff or not shnum or shentsize < 64 or shoff + shnum * shentsize > len(self.raw):
+            raise ValueError(f"{self.path}: missing or truncated section table")
         self.sh = [
             struct.unpack_from("<IIQQQQIIQQ", self.raw, shoff + i * shentsize)
             for i in range(shnum)
@@ -76,8 +91,8 @@ class Elf:
                 return i
         return None
 
-    def _symbols(self) -> list[tuple[str, int, int]]:
-        out: list[tuple[str, int, int]] = []
+    def _symbols(self) -> list[tuple[str, int, int, int]]:
+        out: list[tuple[str, int, int, int]] = []
         for i, s in enumerate(self.sh):
             if s[1] != SHT_SYMTAB:
                 continue
@@ -129,9 +144,13 @@ def _sites(section_index: int | None, elf: Elf) -> set[tuple[int, int]]:
         for k in range(s[5] // entsize):
             _, info, addend = struct.unpack_from("<QQq", body, k * entsize)
             sym = info >> 32
-            target = elf.symbols[sym][1] if sym < len(elf.symbols) else SHN_UNDEF
+            target, value = (
+                elf.symbols[sym][1:3] if sym < len(elf.symbols) else (SHN_UNDEF, 0)
+            )
             if target != SHN_UNDEF:
-                out.add((target, addend))
+                # The site is S + A: a relocation against a defined symbol (not only a
+                # section symbol whose st_value is zero) still names the instruction.
+                out.add((target, value + addend))
     return out
 
 
@@ -207,35 +226,61 @@ def locate_objtool(kernel_output: pathlib.Path | None) -> pathlib.Path | None:
 
 
 def annotate(object_path: pathlib.Path, objtool: pathlib.Path) -> dict:
-    """Run objtool over a prebuilt object so it carries its own site tables."""
+    """Run objtool over a prebuilt object so it carries its own site tables.
+
+    objtool has two command lines. 5.19 and later take the mitigation actions and `-o`
+    directly; older builds, including RHEL 9's 5.14 (the kernel #678 was reported on), take
+    a `check` command that lists its options in `check --help` and rewrites the object in
+    place. The direct form is tried first, then the `check` form on a copy.
+    """
     # objtool prints its usage on stderr.
     help_text = "".join(
         p.stdout + p.stderr
         for p in (
             subprocess.run([str(objtool), "--help"], capture_output=True, text=True),
             subprocess.run([str(objtool)], capture_output=True, text=True),
+            subprocess.run([str(objtool), "check", "--help"], capture_output=True, text=True),
         )
     )
-    flags = ["--module"]
-    if "--rethunk" in help_text:
-        flags.append("--rethunk")
-    if "--retpoline" in help_text:
-        flags.append("--retpoline")
-    if "--orc" in help_text:
-        flags.append("--orc")
-    if "--link" in help_text:
-        flags.append("--link")
+    actions = [f for f in ("--rethunk", "--retpoline", "--orc") if f in help_text]
+    options = [f for f in ("--module", "--link") if f in help_text]
     tmp = object_path.with_name(object_path.name + ".sites.tmp")
-    proc = subprocess.run(
-        [str(objtool), *flags, "-o", str(tmp), str(object_path)],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0 or not tmp.exists():
-        tmp.unlink(missing_ok=True)
+    failures: list[str] = []
+    command: list[str] | None = None
+    if "--output" in help_text:
+        proc = subprocess.run(
+            [str(objtool), *actions, *options, "-o", str(tmp), str(object_path)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0 and tmp.exists():
+            command = [str(objtool), *actions, *options, "-o", "<tmp>", str(object_path)]
+        else:
+            failures.append(
+                f"objtool {' '.join(actions + options)} -o ... exited {proc.returncode}: "
+                f"{proc.stderr.strip()[-800:]}"
+            )
+            tmp.unlink(missing_ok=True)
+    if not tmp.exists():
+        shutil.copyfile(object_path, tmp)
+        proc = subprocess.run(
+            [str(objtool), "check", *actions, *options, str(tmp)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            failures.append(
+                f"objtool check {' '.join(actions + options)} exited {proc.returncode}: "
+                f"{proc.stderr.strip()[-800:]}"
+            )
+            tmp.unlink(missing_ok=True)
+        else:
+            command = [str(objtool), "check", *actions, *options, "<tmp>"]
+    if not tmp.exists():
         raise SystemExit(
-            "check_return_sites: objtool failed on "
-            f"{object_path} (exit {proc.returncode}).\n{proc.stderr.strip()[-1500:]}"
+            f"check_return_sites: objtool at {objtool} could not annotate {object_path}; "
+            "it answered neither the 5.19+ action form nor the older `check` form.\n"
+            + "\n".join(failures)
         )
     before, after = coverage(object_path), coverage(tmp)
     if after["return_thunk_sites"] and after["missing_return_sites"]:
@@ -248,7 +293,8 @@ def annotate(object_path: pathlib.Path, objtool: pathlib.Path) -> dict:
     os.replace(tmp, object_path)
     return {
         "objtool": str(objtool),
-        "flags": flags,
+        "flags": [*actions, *options],
+        "command": command,
         "return_sites_added": after["return_sites"] - before["return_sites"],
         "retpoline_sites_added": after["retpoline_sites"] - before["retpoline_sites"],
     }
@@ -274,6 +320,9 @@ def _emit(payload: dict, as_json: bool) -> None:
     ).format(**payload["coverage"])
     if payload["coverage"]["missing_return_sites"]:
         line += f"  MISSING {payload['coverage']['missing_return_sites']}"
+    if payload["coverage"]["missing_retpoline_sites"]:
+        # Reported, not gated: one indirect site stays unregistered on measured builds.
+        line += f"  indirect missing {payload['coverage']['missing_retpoline_sites']}"
     print(line)
 
 
@@ -332,6 +381,20 @@ def ensure(
         return 1
     obj_report = coverage(object_path)
     payload: dict = {"annotated": False, "coverage_before": report}
+    original: bytes | None = None
+
+    def restore_original() -> None:
+        # The Rust make rule reuses nv-rust.o_binary while its archive is unchanged, so an
+        # annotation that did not fix the module would otherwise persist and hide a retry
+        # with a corrected NV_RS_OBJTOOL.
+        if original is None:
+            return
+        object_path.write_bytes(original)
+        print(
+            f"check_return_sites: restored the unannotated {object_path.name}",
+            file=sys.stderr,
+        )
+
     if obj_report["missing_return_sites"]:
         objtool = locate_objtool(kernel_output)
         if objtool is None:
@@ -345,6 +408,7 @@ def ensure(
                 file=sys.stderr,
             )
             return 1
+        original = object_path.read_bytes()
         payload["annotation"] = annotate(object_path, objtool)
         payload["annotated"] = True
         print(
@@ -361,6 +425,7 @@ def ensure(
             env={**os.environ, "NV_RS_RETURN_SITES_REBUILD": "1"},
         )
         if proc.returncode != 0:
+            restore_original()
             print("check_return_sites: module relink failed", file=sys.stderr)
             return 1
     final = coverage(module)
@@ -368,6 +433,7 @@ def ensure(
     payload["ok"] = final["missing_return_sites"] == 0
     _emit(payload, as_json)
     if not payload["ok"]:
+        restore_original()
         print(
             "check_return_sites: "
             f"{final['missing_return_sites']} return sites are still unregistered after "

@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,7 +36,23 @@ def _load_module():
 MOD = _load_module()
 
 
-class RethunkDetectionTest(unittest.TestCase):
+class _ClearOverrides:
+    """Config and discovery tests must not inherit an override from the caller's shell."""
+
+    VARIABLES = ("NV_RS_KERNEL_RETHUNK", "NV_RS_OBJTOOL")
+
+    def setUp(self):
+        self._saved = {name: os.environ.pop(name, None) for name in self.VARIABLES}
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+class RethunkDetectionTest(_ClearOverrides, unittest.TestCase):
     def test_config_enables_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = pathlib.Path(tmp) / ".config"
@@ -72,6 +89,14 @@ class RethunkDetectionTest(unittest.TestCase):
 class LinkedModuleCoverageTest(unittest.TestCase):
     """The regression the issue reports: every thunk call needs a patchable site."""
 
+    @classmethod
+    def setUpClass(cls):
+        report = MOD.coverage(MODULE)
+        if not report["machine_is_x86_64"]:
+            raise unittest.SkipTest("linked module is not x86-64")
+        if not report["return_thunk_sites"]:
+            raise unittest.SkipTest("linked module was built without return thunks")
+
     def test_every_return_thunk_site_is_registered(self):
         report = MOD.coverage(MODULE)
         self.assertTrue(report["machine_is_x86_64"])
@@ -102,6 +127,14 @@ class LinkedModuleCoverageTest(unittest.TestCase):
 
 @unittest.skipUnless(RUST_OBJECT.exists(), "Rust object not built")
 class RustObjectTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        report = MOD.coverage(RUST_OBJECT)
+        if not report["machine_is_x86_64"]:
+            raise unittest.SkipTest("Rust object is not x86-64")
+        if not report["return_thunk_sites"]:
+            raise unittest.SkipTest("Rust object was built without return thunks")
+
     def test_prebuilt_object_has_no_site_table_of_its_own_before_annotation(self):
         report = MOD.coverage(RUST_OBJECT)
         # The blob is emitted by rustc, which never writes .return_sites; the kernel build
@@ -114,7 +147,7 @@ class RustObjectTest(unittest.TestCase):
         self.assertEqual(report["return_sites"], 0)
 
 
-class ObjtoolDiscoveryTest(unittest.TestCase):
+class ObjtoolDiscoveryTest(_ClearOverrides, unittest.TestCase):
     def test_prefers_the_kernel_build_tree_objtool(self):
         with tempfile.TemporaryDirectory() as tmp:
             tool_dir = pathlib.Path(tmp) / "tools" / "objtool"
@@ -138,6 +171,66 @@ class ObjtoolDiscoveryTest(unittest.TestCase):
                     os.environ.pop("NV_RS_OBJTOOL", None)
                 else:
                     os.environ["NV_RS_OBJTOOL"] = old
+
+
+def _synthetic_elf(*, extended: bool) -> bytes:
+    """A minimal ELF64 object whose site-table entry resolves through a symbol value."""
+    names = b"\0.shstrtab\0.text\0.symtab\0.strtab\0.return_sites\0.rela.return_sites\0"
+    symtab = b"\0" * 24 + struct.pack("<IBBHQQ", 1, 0, 0, 2, 16, 0)
+    rela = struct.pack("<QQq", 0, (1 << 32) | 1, 0)
+    sections = [
+        (0, 0, b"", 0, 0, 0),  # null; section zero carries the escaped count/index
+        (names.index(b".shstrtab"), 3, names, 0, 0, 0),
+        (names.index(b".text"), 1, b"\x90" * 32, 0, 0, 0),
+        (names.index(b".symtab"), 2, symtab, 4, 1, 24),
+        (names.index(b".strtab"), 3, b"\0site\0", 0, 0, 0),
+        (names.index(b".return_sites"), 1, b"\0\0\0\0", 0, 0, 0),
+        (names.index(b".rela.return_sites"), 4, rela, 3, 5, 24),
+    ]
+    offset, bodies, headers = 64, [], []
+    for i, (name, kind, data, link, info, entsize) in enumerate(sections):
+        if i == 0:
+            headers.append(None)
+            continue
+        offset = (offset + 7) & ~7
+        headers.append((name, kind, 0, 0, offset, len(data), link, info, 1, entsize))
+        bodies.append((offset, data))
+        offset += len(data)
+    shoff = (offset + 7) & ~7
+    # Extended numbering keeps the real count in sh_size and the string-table index in
+    # sh_link of section header zero; the ELF header then says 0 and SHN_XINDEX.
+    sh0 = (0, 0, 0, 0, 0, len(sections) if extended else 0, 1 if extended else 0, 0, 0, 0)
+    out = bytearray(shoff + 64 * len(sections))
+    out[:64] = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\0" * 9,
+        1, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64,
+        0 if extended else len(sections), 0xFFFF if extended else 1,
+    )
+    for off, data in bodies:
+        out[off:off + len(data)] = data
+    for i, entry in enumerate([sh0] + headers[1:]):
+        struct.pack_into("<IIQQQQIIQQ", out, shoff + 64 * i, *entry)
+    return bytes(out)
+
+
+class ElfTableTest(unittest.TestCase):
+    def _elf(self, *, extended: bool):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "synthetic.o"
+            path.write_bytes(_synthetic_elf(extended=extended))
+            return MOD.Elf(path)
+
+    def test_extended_section_numbering_is_read_from_section_zero(self):
+        for extended in (False, True):
+            elf = self._elf(extended=extended)
+            self.assertEqual(elf.section(".return_sites"), 5)
+            self.assertEqual(elf.section(".rela.return_sites"), 6)
+
+    def test_site_offset_adds_the_symbol_value(self):
+        elf = self._elf(extended=False)
+        # One rela against a defined .text symbol at st_value 16 with addend 0.
+        self.assertEqual(MOD._sites(elf.section(".return_sites"), elf), {(2, 16)})
 
 
 if __name__ == "__main__":

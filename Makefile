@@ -14,7 +14,7 @@ modules:
 	@python3 $(ROOT)/tools/check_return_sites.py --ensure $(ROOT)/kernel-open/nvidia_rs.ko \
 		--object $(ROOT)/kernel-open/nvidia/nv-rust.o_binary \
 		--kernel-output $(KERNEL_OUTPUT) \
-		--rebuild "$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open modules"
+		--rebuild "$(MAKE) -C $(abspath $(KERNEL_OUTPUT)) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open modules"
 	cd $(ROOT) && \
 		KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(realpath $(KERNEL_OUTPUT))) \
 		python3 tools/check_kernel_module.py
